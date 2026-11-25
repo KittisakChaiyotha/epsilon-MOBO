@@ -141,13 +141,17 @@ path and an average of paths, so it has no PF/DS option.
 
 HVC computes each candidate's exclusive contribution to the original
 normalized candidate front once, then selects the batch from the largest
-initial contributions. The candidate front, normalization and reference
-remain fixed during this calculation. The shared implementation in
+initial contributions. Candidates with equal scores keep their NSGA-II order.
+The candidate front, normalization and reference remain fixed during this
+calculation. The shared implementation in
 `methods.py` uses exact HV for up to three objectives and 4,096 scrambled
 Sobol samples for more objectives. The QMC calculation uses one base sample
 set shared across candidate-specific boxes, with its seed drawn from the
 seeded Torch random stream. HVI selects candidates sequentially and augments
 its temporary observation archive after each selection.
+
+ParEGO draws a separate scalarization for each candidate. It optimizes the
+candidates in order and passes earlier proposals as pending points.
 
 The demo settings do **not** reproduce the full nine-problem, 20-repetition
 experiment in the paper. Running more ε values or using the manuscript budget

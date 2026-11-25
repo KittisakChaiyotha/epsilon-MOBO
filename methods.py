@@ -21,7 +21,7 @@ DTYPE = torch.double
 
 # Version tag embedded in every result file for provenance checking.
 # Bump whenever algorithmic behavior changes.
-CODE_VERSION = "batch-q1248-v4.8-hvc-2026-11-20"
+CODE_VERSION = "batch-q1248-v4.9-2026-11-25"
 GP_FIT_POLICY = "singletaskgp-defaults-except-matern52-10-attempts-best-per-objective-flexible-nobj"
 HV_EXACT_MAX_NOBJ = 3
 HV_QMC_SAMPLES = 4096
@@ -305,8 +305,8 @@ def _hvc_selection(Y: torch.Tensor, q: int,
     Normalize the original candidates once and keep that front and reference
     fixed while scoring every candidate. Select the largest initial exclusive
     contributions without recomputing scores after individual selections.
-    Use exact HV through three objectives and shared-base Sobol QMC above
-    that threshold.
+    Preserve the incoming NSGA-II order for equal scores. Use exact HV
+    through three objectives and shared-base Sobol QMC above that threshold.
     References: [zitzler1999hypervolume, beume2007smsemoa].
     """
     if Y.ndim != 2:
@@ -319,21 +319,19 @@ def _hvc_selection(Y: torch.Tensor, q: int,
     if not torch.isfinite(Y).all():
         raise RuntimeError("HVC received NaN/Inf candidate values")
 
-    Y_min = Y.min(dim=0).values
-    Y_rng = (Y.max(dim=0).values - Y_min).clamp(min=1e-12)
-    Y = (Y - Y_min) / Y_rng
+    Y_max = Y.max(dim=0).values
+    Y_rng = (Y_max - Y.min(dim=0).values).clamp(min=1e-12)
+    # Negate the manuscript's normalized minimization coordinates for BoTorch.
+    Y = (Y - Y_max) / Y_rng
     if ref_point is None:
-        # MAXIMIZATION convention (BoTorch): ref must be dominated by all
-        # points, i.e. BELOW the (now normalized) front.
-        ref_point = -0.1 * torch.ones(
-            Y.shape[1], dtype=Y.dtype, device=Y.device
-        )
+        ref_point = Y.new_full((Y.shape[1],), -1.1)
     else:
         ref_point = (
-            ref_point.to(dtype=Y.dtype, device=Y.device) - Y_min
+            ref_point.to(dtype=Y.dtype, device=Y.device) - Y_max
         ) / Y_rng
 
-    nd_mask = is_non_dominated(Y)
+    # Retain the first copy of each non-dominated objective vector for scoring.
+    nd_mask = is_non_dominated(Y, deduplicate=True)
     nd_idx = torch.where(nd_mask)[0]
     front = Y[nd_mask]
     if front.shape[0] == 0:
@@ -351,7 +349,7 @@ def _hvc_selection(Y: torch.Tensor, q: int,
         seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
         contributions[nd_idx] = _hvc_contributions_qmc(front, ref_point, seed)
 
-    return contributions.topk(min(q, M)).indices
+    return torch.argsort(contributions, descending=True, stable=True)[:q]
 
 
 def _hvc_contributions_qmc(
@@ -373,7 +371,7 @@ def _hvc_contributions_qmc(
         side = front[pos] - ref_point
         if bool((side <= 0).any()):
             continue
-        samples = ref_point + side * base
+        samples = front[pos] - side * base
         keep = torch.arange(front.shape[0], device=front.device) != pos
         covering = front[keep]
         uncovered = torch.ones(
@@ -1350,7 +1348,10 @@ def _parego_candidate(
     bounds_unit: torch.Tensor,
     q: int = 1,
 ) -> torch.Tensor:
-    """Generate candidates using BoTorch qLogNParEGO.
+    """Generate ParEGO candidates sequentially with one scalarization per point.
+
+    Each acquisition samples its own simplex weights. BoTorch optimizes the
+    list one candidate at a time and treats earlier candidates as pending.
 
     Research basis: ParEGO random Tchebycheff scalarization
     [knowles2006parego], broader random-scalarization MOBO
@@ -1360,20 +1361,20 @@ def _parego_candidate(
     if qLogNParEGO is None:
         raise ImportError("qLogNParEGO requires a newer botorch; "
                           "upgrade botorch to use the ParEGO baseline.")
-    from botorch.optim import optimize_acqf
+    from botorch.optim.optimize import optimize_acqf_list
 
-    acq = qLogNParEGO(
-        model=model,
-        X_baseline=train_x,
-    )
-    candidates, _ = optimize_acqf(
-        acq_function=acq,
+    acquisitions = [
+        qLogNParEGO(model=model, X_baseline=train_x)
+        for _ in range(q)
+    ]
+    candidates, _ = optimize_acqf_list(
+        acq_function_list=acquisitions,
         bounds=bounds_unit,
-        q=q,
         num_restarts=10,
         raw_samples=512,
+        options={"batch_limit": 5, "maxiter": 200},
     )
-    return candidates
+    return candidates.detach()
 
 
 # ============================================================
